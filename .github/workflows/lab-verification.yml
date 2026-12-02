@@ -24,7 +24,7 @@ jobs:
             echo "print(unknown_value)" > /tmp/quality.py
             if ruff check --select F821 /tmp/quality.py; then exit 1; else test "$?" -eq 1; fi
             mkdir /tmp/leak-test
-            printf "github_pat = ghp_%s\\n" "$(printf %036d 0)" > /tmp/leak-test/sample.env
+            printf "github_pat = ghp_%s\n" "$(head -c 18 /dev/urandom | od -An -tx1 | tr -d " \\n")" > /tmp/leak-test/sample.env
             if gitleaks dir --redact --no-banner /tmp/leak-test; then exit 1; else test "$?" -eq 1; fi
             mkdir /tmp/policy
             echo "GRANT SELECT ON peaks TO PUBLIC" > /tmp/policy/permission.sql
@@ -53,6 +53,41 @@ jobs:
           docker exec -i pg pg_restore -U postgres -d restored --exit-on-error < alpha.dump
           docker exec pg psql -U postgres -d restored -c 'SELECT region FROM peaks LIMIT 1'
           cat postgresql.sql
+      - name: Exercise TEST, manual STAGE migration and separate PROD pipeline
+        shell: bash
+        run: |
+          set -euo pipefail
+          export BUILD_ID="$GITHUB_RUN_ID" GIT_SHA="$GITHUB_SHA"
+          export TEST_DB_PASSWORD=$(openssl rand -hex 16) STAGE_DB_PASSWORD=$(openssl rand -hex 16) PROD_DB_PASSWORD=$(openssl rand -hex 16) APP_SECRET=$(openssl rand -hex 32)
+          export HUB_REPO=localhost:5000/alpha-api
+          docker run -d -p 127.0.0.1:5000:5000 registry:2
+          docker build -t "$HUB_REPO:dev-$GIT_SHA" .
+          for tag in dev prod; do
+            docker tag "$HUB_REPO:dev-$GIT_SHA" "$HUB_REPO:$tag-$GIT_SHA"
+            docker push "$HUB_REPO:$tag-$GIT_SHA"
+          done
+          export APP_IMAGE="$HUB_REPO:dev-$GIT_SHA" API_PORT=8191 DB_PASSWORD="$TEST_DB_PASSWORD"
+          docker build -f ci/labs/migrations.Dockerfile -t "alpha-migrations:$BUILD_ID" .
+          dc() { docker compose -p "alpha-$1" -f ci/labs/stand.yaml "${@:2}"; }
+          dc test up -d --wait db
+          dc test run --rm migration -target=2 migrate
+          dc test up -d --wait api
+          curl --fail 'http://localhost:8191/api/peaks?region=Caucasus'
+          bash ci/labs/manual-stage.sh
+          GIT_REF=refs/heads/dev bash ci/labs/release.sh
+          curl --fail 'http://localhost:8192/api/peaks?region=Caucasus'
+          export DB_PASSWORD="$PROD_DB_PASSWORD" API_PORT=8193
+          dc prod up -d --wait db
+          dc prod run --rm migration -target=2 migrate
+          dc prod exec -T db psql -v ON_ERROR_STOP=1 -U alpha -d alpha -c "INSERT INTO peaks(name,height,country,region) VALUES ('Elbrus',5642,'RU','Caucasus')"
+          GIT_REF=refs/heads/prod bash ci/labs/release.sh
+          curl --fail 'http://localhost:8193/api/peaks?region=Caucasus' | tee /tmp/peaks.json
+          python -c "import json; assert json.load(open('/tmp/peaks.json'))[0]['height'] == 5642"
+          cat evidence/backup.sha256
+          dc prod exec -T db createdb -U alpha backup_check
+          docker run --rm -v alpha-prod-backups:/backup:ro postgres:16-alpine cat "/backup/alpha-$BUILD_ID.dump" | dc prod exec -T db pg_restore -U alpha --exit-on-error -d backup_check
+          dc prod exec -T db psql -At -U alpha -d backup_check -c 'SELECT name FROM peaks' | grep -Fx Elbrus
+          echo 'TEST/STAGE/PROD schema comparison and backup row verified'
       - uses: actions/upload-artifact@v4
         with:
           name: postgresql-schema
