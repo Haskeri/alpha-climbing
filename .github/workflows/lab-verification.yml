@@ -1,0 +1,94 @@
+name: Alpha lab verification
+on:
+  pull_request:
+    branches: [dev, prod]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build verifier
+        run: docker build -f ci/labs/checks.Dockerfile -t alpha-checks .
+      - name: Check quality, secrets and PostgreSQL policy
+        run: |
+          docker run --rm alpha-checks ruff check --select E9,F63,F7,F82 server
+          docker run --rm alpha-checks gitleaks dir --redact --no-banner .
+          docker run --rm alpha-checks python ci/labs/sql_policy.py
+      - name: Run unit and integration tests
+        run: docker run --rm alpha-checks python -m unittest discover -v -s server/tests
+      - name: Demonstrate blocking gates on temporary fixtures
+        run: |
+          docker run --rm alpha-checks sh -ec '
+            echo "print(unknown_value)" > /tmp/quality.py
+            if ruff check --select F821 /tmp/quality.py; then exit 1; else test "$?" -eq 1; fi
+            mkdir /tmp/leak-test
+            printf "github_pat = ghp_%s\n" "$(head -c 18 /dev/urandom | od -An -tx1 | tr -d " \\n")" > /tmp/leak-test/sample.env
+            if gitleaks dir --redact --no-banner /tmp/leak-test; then exit 1; else test "$?" -eq 1; fi
+            mkdir /tmp/policy
+            echo "GRANT SELECT ON peaks TO PUBLIC" > /tmp/policy/permission.sql
+            cd /tmp/policy
+            if python /src/ci/labs/sql_policy.py; then exit 1; else test "$?" -eq 1; fi
+          '
+      - name: Demonstrate failing test with changed application code
+        run: |
+          docker run --rm alpha-checks sh -ec '
+            sed -i "s/return value.strip() or None/return value or None/" server/app/regions.py
+            if python -m unittest discover -v -s server/tests -p test_regions.py; then exit 1; else test "$?" -eq 1; fi
+          '
+      - name: Verify native PostgreSQL schema dump and backup restoration
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker network create alpha-verify
+          DB_PASSWORD=$(openssl rand -hex 24)
+          docker run -d --name pg --network alpha-verify -e POSTGRES_PASSWORD="$DB_PASSWORD" -e POSTGRES_DB=alpha postgres:16-alpine
+          for i in {1..45}; do docker exec pg pg_isready -U postgres && break; sleep 2; done
+          docker build -f ci/labs/migrations.Dockerfile -t migrations .
+          docker run --rm --network alpha-verify -e FLYWAY_URL=jdbc:postgresql://pg:5432/alpha -e FLYWAY_USER=postgres -e FLYWAY_PASSWORD="$DB_PASSWORD" migrations migrate
+          docker exec pg pg_dump -U postgres -s -O -x -T public.flyway_schema_history alpha > postgresql.sql
+          docker exec pg pg_dump -U postgres -Fc alpha > alpha.dump
+          docker exec pg createdb -U postgres restored
+          docker exec -i pg pg_restore -U postgres -d restored --exit-on-error < alpha.dump
+          docker exec pg psql -U postgres -d restored -c 'SELECT region FROM peaks LIMIT 1'
+          cat postgresql.sql
+      - name: Exercise TEST, manual STAGE migration and separate PROD pipeline
+        shell: bash
+        run: |
+          set -euo pipefail
+          export BUILD_ID="$GITHUB_RUN_ID" GIT_SHA="$GITHUB_SHA"
+          export TEST_DB_PASSWORD=$(openssl rand -hex 16) STAGE_DB_PASSWORD=$(openssl rand -hex 16) PROD_DB_PASSWORD=$(openssl rand -hex 16) APP_SECRET=$(openssl rand -hex 32)
+          export HUB_REPO=localhost:5000/alpha-api
+          docker run -d -p 127.0.0.1:5000:5000 registry:2
+          docker build -t "$HUB_REPO:dev-$GIT_SHA" .
+          for tag in dev prod; do
+            docker tag "$HUB_REPO:dev-$GIT_SHA" "$HUB_REPO:$tag-$GIT_SHA"
+            docker push "$HUB_REPO:$tag-$GIT_SHA"
+          done
+          export APP_IMAGE="$HUB_REPO:dev-$GIT_SHA" API_PORT=8191 DB_PASSWORD="$TEST_DB_PASSWORD"
+          docker build -f ci/labs/migrations.Dockerfile -t "alpha-migrations:$BUILD_ID" .
+          dc() { docker compose -p "alpha-$1" -f ci/labs/stand.yaml "${@:2}"; }
+          dc test up -d --wait db
+          dc test run --rm migration -target=2 migrate
+          dc test up -d --wait api
+          curl --fail 'http://localhost:8191/api/peaks?region=Caucasus'
+          bash ci/labs/manual-stage.sh
+          GIT_REF=refs/heads/dev bash ci/labs/release.sh
+          curl --fail 'http://localhost:8192/api/peaks?region=Caucasus'
+          export DB_PASSWORD="$PROD_DB_PASSWORD" API_PORT=8193
+          dc prod up -d --wait db
+          dc prod run --rm migration -target=2 migrate
+          dc prod exec -T db psql -v ON_ERROR_STOP=1 -U alpha -d alpha -c "INSERT INTO peaks(name,height,country,region) VALUES ('Elbrus',5642,'RU','Caucasus')"
+          GIT_REF=refs/heads/prod bash ci/labs/release.sh
+          curl --fail 'http://localhost:8193/api/peaks?region=Caucasus' | tee /tmp/peaks.json
+          python -c "import json; assert json.load(open('/tmp/peaks.json'))[0]['height'] == 5642"
+          cat evidence/backup.sha256
+          dc prod exec -T db createdb -U alpha backup_check
+          docker run --rm -v alpha-prod-backups:/backup:ro postgres:16-alpine cat "/backup/alpha-$BUILD_ID.dump" | dc prod exec -T db pg_restore -U alpha --exit-on-error -d backup_check
+          dc prod exec -T db psql -At -U alpha -d backup_check -c 'SELECT name FROM peaks' | grep -Fx Elbrus
+          echo 'TEST/STAGE/PROD schema comparison and backup row verified'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: postgresql-schema
+          path: postgresql.sql

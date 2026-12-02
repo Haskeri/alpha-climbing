@@ -1,0 +1,1 @@
+ALTER TABLE peaks ADD COLUMN region VARCHAR(80);
