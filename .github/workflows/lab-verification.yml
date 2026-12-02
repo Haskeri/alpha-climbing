@@ -1,0 +1,40 @@
+name: Alpha lab verification
+on:
+  pull_request:
+    branches: [dev, prod]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build verifier
+        run: docker build -f ci/labs/checks.Dockerfile -t alpha-checks .
+      - name: Check quality, secrets and PostgreSQL policy
+        run: |
+          docker run --rm alpha-checks ruff check --select E9,F63,F7,F82 server
+          docker run --rm alpha-checks gitleaks dir --redact --no-banner .
+          docker run --rm alpha-checks python ci/labs/sql_policy.py
+      - name: Run unit and integration tests
+        run: docker run --rm alpha-checks python -m unittest discover -v -s server/tests
+      - name: Verify native PostgreSQL schema dump and backup restoration
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker network create alpha-verify
+          DB_PASSWORD=$(openssl rand -hex 24)
+          docker run -d --name pg --network alpha-verify -e POSTGRES_PASSWORD="$DB_PASSWORD" -e POSTGRES_DB=alpha postgres:16-alpine
+          for i in {1..45}; do docker exec pg pg_isready -U postgres && break; sleep 2; done
+          docker build -f ci/labs/migrations.Dockerfile -t migrations .
+          docker run --rm --network alpha-verify -e FLYWAY_URL=jdbc:postgresql://pg:5432/alpha -e FLYWAY_USER=postgres -e FLYWAY_PASSWORD="$DB_PASSWORD" migrations migrate
+          docker exec pg pg_dump -U postgres -s -O -x -T public.flyway_schema_history alpha > postgresql.sql
+          docker exec pg pg_dump -U postgres -Fc alpha > alpha.dump
+          docker exec pg createdb -U postgres restored
+          docker exec -i pg pg_restore -U postgres -d restored --exit-on-error < alpha.dump
+          docker exec pg psql -U postgres -d restored -c 'SELECT region FROM peaks LIMIT 1'
+          cat postgresql.sql
+      - uses: actions/upload-artifact@v4
+        with:
+          name: postgresql-schema
+          path: postgresql.sql
