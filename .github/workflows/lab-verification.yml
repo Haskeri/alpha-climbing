@@ -18,6 +18,25 @@ jobs:
           docker run --rm alpha-checks python ci/labs/sql_policy.py
       - name: Run unit and integration tests
         run: docker run --rm alpha-checks python -m unittest discover -v -s server/tests
+      - name: Demonstrate blocking gates on temporary fixtures
+        run: |
+          docker run --rm alpha-checks sh -ec '
+            echo "print(unknown_value)" > /tmp/quality.py
+            if ruff check --select F821 /tmp/quality.py; then exit 1; else test "$?" -eq 1; fi
+            mkdir /tmp/leak-test
+            printf "github_pat = ghp_%s\\n" "$(printf %036d 0)" > /tmp/leak-test/sample.env
+            if gitleaks dir --redact --no-banner /tmp/leak-test; then exit 1; else test "$?" -eq 1; fi
+            mkdir /tmp/policy
+            echo "GRANT SELECT ON peaks TO PUBLIC" > /tmp/policy/permission.sql
+            cd /tmp/policy
+            if python /src/ci/labs/sql_policy.py; then exit 1; else test "$?" -eq 1; fi
+          '
+      - name: Demonstrate failing test with changed application code
+        run: |
+          docker run --rm alpha-checks sh -ec '
+            sed -i "s/return value.strip() or None/return value or None/" server/app/regions.py
+            if python -m unittest discover -v -s server/tests -p test_regions.py; then exit 1; else test "$?" -eq 1; fi
+          '
       - name: Verify native PostgreSQL schema dump and backup restoration
         shell: bash
         run: |
