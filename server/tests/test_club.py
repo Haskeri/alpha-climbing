@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from app import create_app
-from app.models import ROLE_ADMIN, User, db
+from app.models import ROLE_ADMIN, ROLE_LEADER, User, db
 
 
 class ClubTests(unittest.TestCase):
@@ -22,9 +22,10 @@ class ClubTests(unittest.TestCase):
         self.client = self.app.test_client()
         self.password = secrets.token_urlsafe(16)
         with self.app.app_context():
-            admin = User(login="leader", full_name="Test Leader", role=ROLE_ADMIN, is_approved=True)
-            admin.set_password(self.password)
-            db.session.add(admin)
+            for login, role in (("admin", ROLE_ADMIN), ("leader", ROLE_LEADER)):
+                account = User(login=login, full_name=login.title(), role=role, is_approved=True)
+                account.set_password(self.password)
+                db.session.add(account)
             db.session.commit()
         self.headers = self.login("leader")
 
@@ -42,6 +43,7 @@ class ClubTests(unittest.TestCase):
         return self.post("peaks", name="Elbrus", height=5642, country="RU", region=" Кавказ ")
 
     def test_registration_approval(self):
+        self.headers = self.login("admin")
         account = self.post("auth/register", login="guest", full_name="Guest", password=self.password)["user"]
         self.assertEqual(self.client.post("/api/auth/login", json={"login":"guest","password":self.password}).status_code, 403)
         self.assertEqual(self.client.get("/api/admin/requests", headers=self.headers).json[0]["id"], account["id"])
