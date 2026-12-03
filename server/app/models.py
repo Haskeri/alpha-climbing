@@ -54,6 +54,7 @@ class Peak(db.Model):
     name = db.Column(db.String(128), unique=True, nullable=False)
     height = db.Column(db.Integer, nullable=False)
     country = db.Column(db.String(128), nullable=False)
+    region = db.Column(db.String(80), index=True)
     groups = db.relationship("ClimbingGroup", back_populates="peak")
 
     @property
@@ -68,6 +69,7 @@ class Peak(db.Model):
             "name": self.name,
             "height": self.height,
             "country": self.country,
+            "region": self.region,
             "has_ascent": self.has_ascent,
             "groups_count": len(self.groups),
         }

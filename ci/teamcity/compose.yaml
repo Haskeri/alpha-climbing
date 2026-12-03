@@ -1,0 +1,24 @@
+name: alpha-lr4
+services:
+  server:
+    image: jetbrains/teamcity-server:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8111:8111"
+    volumes:
+      - server-data:/data/teamcity_server/datadir
+      - server-logs:/opt/teamcity/logs
+  agent:
+    image: jetbrains/teamcity-agent:latest-linux-sudo
+    restart: unless-stopped
+    environment:
+      SERVER_URL: http://server:8111
+      AGENT_NAME: alpha-lab-agent
+    depends_on: [server]
+    volumes:
+      - agent-conf:/data/teamcity_agent/conf
+      - /var/run/docker.sock:/var/run/docker.sock
+volumes:
+  server-data:
+  server-logs:
+  agent-conf:

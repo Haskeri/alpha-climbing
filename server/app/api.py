@@ -5,6 +5,7 @@ from functools import wraps
 from flask import Blueprint, current_app, g, jsonify, request
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 
+from .regions import normalize_region
 from . import __version__
 from .models import (
     ROLE_ADMIN,
@@ -160,7 +161,10 @@ def me():
 
 @api.get("/peaks")
 def peaks_list():
-    peaks = Peak.query.order_by(Peak.height.desc()).all()
+    query = Peak.query
+    if request.args.get("region"):
+        query = query.filter_by(region=request.args["region"].strip())
+    peaks = query.order_by(Peak.height.desc()).all()
     return jsonify([p.to_dict() for p in peaks])
 
 
@@ -182,12 +186,14 @@ def _peak_fields(data):
 @login_required(ROLE_LEADER, ROLE_ADMIN)
 def peaks_create():
     try:
-        name, height, country = _peak_fields(_json())
+        data = _json()
+        name, height, country = _peak_fields(data)
+        region = normalize_region(data.get("region"))
     except ValueError as exc:
         return error(str(exc), 400)
     if Peak.query.filter_by(name=name).first():
         return error("Такая вершина уже есть в каталоге", 409)
-    peak = Peak(name=name, height=height, country=country)
+    peak = Peak(name=name, height=height, country=country, region=region)
     db.session.add(peak)
     db.session.commit()
     current_app.logger.info("%s добавил вершину «%s» (%s м)", g.user.login, name, height)
@@ -203,7 +209,11 @@ def peaks_update(peak_id):
     if peak.has_ascent:
         return error("Нельзя изменить вершину, на которую уже совершено восхождение", 409)
     try:
-        peak.name, peak.height, peak.country = _peak_fields(_json())
+        data = _json()
+        fields = _peak_fields(data)
+        region = normalize_region(data.get("region", peak.region))
+        peak.name, peak.height, peak.country = fields
+        peak.region = region
     except ValueError as exc:
         return error(str(exc), 400)
     db.session.commit()
